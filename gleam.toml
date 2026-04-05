@@ -1,0 +1,11 @@
+name = "chessy"
+version = "0.1.0"
+target = "javascript"
+
+description = "A chess engine library for Gleam"
+
+[dependencies]
+gleam_stdlib = ">= 0.44.0 and < 2.0.0"
+
+[dev_dependencies]
+gleeunit = ">= 1.0.0 and < 2.0.0"
