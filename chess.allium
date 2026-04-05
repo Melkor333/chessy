@@ -1,0 +1,367 @@
+-- allium: 3
+-- chess.allium
+
+-- Scope: Standard chess engine as an immutable library with no UI
+-- Includes:
+--   - Board, pieces, and position representation
+--   - Move validation (all standard FIDE piece movement rules)
+--   - Special moves: castling, en passant, pawn promotion
+--   - Game state queries: legal moves, check, checkmate, stalemate
+--   - All FIDE automatic draw conditions
+--   - PGN export
+--   - Programmatic API surface (library, no UI)
+-- Excludes:
+--   - Time controls (caller's responsibility)
+--   - Turn order enforcement (caller manages whose turn it is)
+--   - Draw offers / resignation (no explicit game termination by the library)
+--   - PGN import (deferred)
+--   - Chess960 / Fischer Random (deferred)
+--   - AI / computer player (caller provides moves)
+
+------------------------------------------------------------
+-- Value Types
+------------------------------------------------------------
+
+value Square {
+    file: a | b | c | d | e | f | g | h
+    rank: Integer   -- 1 through 8
+}
+
+value Move {
+    from: Square
+    to: Square
+}
+
+value CastlingRights {
+    white_kingside: Boolean
+    white_queenside: Boolean
+    black_kingside: Boolean
+    black_queenside: Boolean
+}
+
+------------------------------------------------------------
+-- Enumerations
+------------------------------------------------------------
+
+enum Color { white | black }
+
+enum PieceKind { king | queen | rook | bishop | knight | pawn }
+
+enum DrawReason {
+    stalemate
+    fifty_move_rule
+    threefold_repetition
+    insufficient_material
+    dead_position
+}
+
+enum GameOutcome {
+    in_progress
+    checkmate
+    draw
+}
+
+------------------------------------------------------------
+-- Entities and Variants
+------------------------------------------------------------
+
+entity Piece {
+    kind: PieceKind
+    color: Color
+}
+
+entity SquareOccupancy {
+    square: Square
+    piece: Piece?
+}
+
+entity Position {
+    -- The complete state of a chess position, sufficient to determine all legal moves
+    squares: List<SquareOccupancy>          -- 64 entries, one per square
+    active_color: Color                     -- whose turn it is to move
+    castling_rights: CastlingRights
+    en_passant_target: Square?              -- square a capturing pawn would land on, if available
+    halfmove_clock: Integer                 -- moves since last capture or pawn advance (for 50-move rule)
+    fullmove_number: Integer                -- increments after Black's move
+
+    -- Derived
+    is_check: is_king_in_check(squares, active_color)
+    legal_moves: legal_moves_for(squares, active_color, castling_rights, en_passant_target)
+    has_legal_moves: legal_moves.count > 0
+    has_insufficient_material: insufficient_material(squares)
+    is_dead_position: dead_position(squares)
+}
+
+entity HistoryEntry {
+    move: Move
+    piece_moved: Piece
+    piece_captured: Piece?
+    promotion_piece: PieceKind?             -- set when a pawn promotes
+    position_before: Position               -- position prior to this move (for repetition detection)
+    is_en_passant: Boolean
+    is_castling: Boolean
+}
+
+entity Game {
+    -- Immutable snapshot of a game; apply_move produces a new Game
+    position: Position
+    history: List<HistoryEntry>             -- ordered from first move to most recent
+
+    -- Derived
+    outcome: derive_outcome(position, history)
+    is_checkmate: outcome = checkmate
+    is_draw: outcome = draw
+    draw_reason: draw_reason_for(position, history)     -- null unless is_draw
+    legal_moves: position.legal_moves
+    is_in_check: position.is_check
+    captured_by_white: pieces_captured_by(history, white)
+    captured_by_black: pieces_captured_by(history, black)
+    has_pending_promotion: pending_promotion(position, history)
+
+    invariant OutcomeConsistency {
+        outcome = in_progress implies position.has_legal_moves
+    }
+
+    invariant CheckmateRequiresCheck {
+        is_checkmate implies position.is_check
+    }
+
+    invariant DrawDoesNotRequireCheck {
+        is_draw implies not is_checkmate
+    }
+}
+
+------------------------------------------------------------
+-- Rules
+------------------------------------------------------------
+
+-- ---- Game creation ----
+
+rule NewStandardGame {
+    when: CallerCreatesGame()
+    ensures: Game.created(
+        position: standard_starting_position(),
+        history: {}
+    )
+}
+
+rule NewGameFromPosition {
+    when: CallerCreatesGameFromPosition(fen)
+    let parsed = parse_fen(fen)
+    requires: exists parsed
+    ensures: Game.created(
+        position: parsed,
+        history: {}
+    )
+}
+
+rule RejectInvalidFen {
+    when: CallerCreatesGameFromPosition(fen)
+    let parsed = parse_fen(fen)
+    requires: not exists parsed
+    ensures: FenRejected(fen)
+}
+
+-- ---- Move application ----
+
+rule ApplyMove {
+    when: CallerAppliesMove(game, move)
+    requires: move in game.position.legal_moves
+    requires: game.outcome = in_progress
+    let next_position = apply_move(game.position, move)
+    let captured = piece_captured_by_move(game.position, move)
+    let moved = piece_at(game.position.squares, move.from)
+    let is_ep = is_en_passant_capture(game.position, move)
+    let is_castle = is_castling_move(game.position, move)
+    let prom = pawn_promotion_kind(game.position, move)
+    let entry = HistoryEntry.created(
+        move: move,
+        piece_moved: moved,
+        piece_captured: captured,
+        promotion_piece: prom,
+        position_before: game.position,
+        is_en_passant: is_ep,
+        is_castling: is_castle
+    )
+    ensures: Game.created(
+        position: next_position,
+        history: append(game.history, entry)
+    )
+}
+
+rule RejectIllegalMove {
+    when: CallerAppliesMove(game, move)
+    requires: move not in game.position.legal_moves or game.outcome != in_progress
+    ensures: MoveRejected(game, move)
+}
+
+-- ---- Pawn promotion ----
+-- When a pawn reaches the back rank, it is placed there as a pawn until
+-- the caller resolves the promotion via CallerSelectsPromotion.
+-- The game continues to accept other moves; promotion may be deferred or ignored.
+
+rule SelectPromotion {
+    when: CallerSelectsPromotion(game, piece_kind)
+    requires: game.has_pending_promotion
+    requires: piece_kind in {queen, rook, bishop, knight}
+    let promoted = apply_promotion(game.position, piece_kind)
+    ensures: Game.created(
+        position: promoted,
+        history: game.history
+    )
+}
+
+-- ---- Navigation through history ----
+
+rule NavigateToHistoryEntry {
+    when: CallerNavigatesTo(game, move_index)
+    requires: move_index >= 0
+    requires: move_index < game.history.count
+    let target_entry = history_at(game.history, move_index)
+    let trimmed = history_up_to(game.history, move_index)
+    ensures: Game.created(
+        position: target_entry.position_before,
+        history: trimmed
+    )
+}
+
+rule NavigateToStart {
+    when: CallerNavigatesTo(game, move_index)
+    requires: move_index = 0
+    requires: game.history.count > 0
+    let start_position = game.history.first.position_before
+    ensures: Game.created(
+        position: start_position,
+        history: {}
+    )
+}
+
+-- ---- PGN export ----
+
+rule ExportPgn {
+    when: CallerExportsPgn(game)
+    ensures: PgnProduced(game, pgn_string(game.history, game.outcome))
+}
+
+------------------------------------------------------------
+-- Invariants
+------------------------------------------------------------
+
+invariant SingleKingPerSide {
+    for p in Positions:
+        count_pieces(p.squares, king, white) = 1
+        and count_pieces(p.squares, king, black) = 1
+}
+
+invariant HalfmoveClockBounds {
+    for p in Positions:
+        p.halfmove_clock >= 0 and p.halfmove_clock <= 100
+}
+
+invariant RankBounds {
+    for s in SquareOccupancies:
+        s.square.rank >= 1 and s.square.rank <= 8
+}
+
+------------------------------------------------------------
+-- Actor Declarations
+------------------------------------------------------------
+
+actor LibraryConsumer {
+    identified_by: ConsumerContext where active = true
+}
+
+external entity ConsumerContext {
+    active: Boolean
+}
+
+------------------------------------------------------------
+-- Surfaces
+------------------------------------------------------------
+
+surface GameApi {
+    facing caller: LibraryConsumer
+
+    provides:
+        -- Start a new standard game from the initial position
+        CallerCreatesGame()
+
+        -- Start a game from a FEN string (returns FenRejected if FEN is invalid)
+        CallerCreatesGameFromPosition(fen: String)
+
+        -- Apply a move; returns the new Game or MoveRejected if the move is illegal
+        -- or the game is already decided. The input Game is unchanged.
+        CallerAppliesMove(game: Game, move: Move)
+
+        -- Resolve a pending pawn promotion. May be called at any time; if no promotion
+        -- is pending the call has no effect.
+        CallerSelectsPromotion(game: Game, piece_kind: PieceKind)
+
+        -- Navigate to a point in the move history by zero-based index.
+        -- Returns a Game whose position is the one before that move was played.
+        CallerNavigatesTo(game: Game, move_index: Integer)
+
+        -- Export the game as a PGN string
+        CallerExportsPgn(game: Game)
+
+    @guarantee ImmutabilityContract
+        -- Every operation returns a new Game value; the input Game is never modified.
+        -- Callers may freely retain references to earlier Game instances.
+
+    @guarantee LegalMovesExhaustive
+        -- The legal_moves set on any Game with outcome = in_progress is complete
+        -- and correct per FIDE rules, including castling, en passant, and promotions.
+
+    @guarantee OutcomeAccuracy
+        -- outcome, is_checkmate, is_draw and draw_reason accurately reflect the
+        -- position per all FIDE automatic draw conditions: stalemate, 50-move rule,
+        -- threefold repetition, insufficient material, and dead position.
+}
+
+surface GameStateView {
+    facing caller: LibraryConsumer
+    context game: Game
+
+    exposes:
+        game.outcome
+        game.is_checkmate
+        game.is_draw
+        game.draw_reason
+        game.is_in_check
+        game.legal_moves
+        game.has_pending_promotion
+        game.position.active_color
+        game.position.castling_rights
+        game.position.en_passant_target
+        game.position.halfmove_clock
+        game.position.fullmove_number
+        game.position.squares
+        game.history
+        game.captured_by_white
+        game.captured_by_black
+}
+
+------------------------------------------------------------
+-- Deferred Specifications
+------------------------------------------------------------
+
+deferred apply_move                  -- see: detail/move-application.allium
+deferred legal_moves_for             -- see: detail/move-generation.allium
+deferred is_king_in_check            -- see: detail/move-generation.allium
+deferred insufficient_material       -- see: detail/draw-detection.allium
+deferred dead_position               -- see: detail/draw-detection.allium
+deferred derive_outcome              -- see: detail/draw-detection.allium
+deferred draw_reason_for             -- see: detail/draw-detection.allium
+deferred pgn_string                  -- see: detail/pgn.allium
+deferred parse_fen                   -- see: detail/fen.allium
+deferred standard_starting_position  -- see: detail/fen.allium
+
+------------------------------------------------------------
+-- Open Questions
+------------------------------------------------------------
+
+open question "Should the library expose a validate_position function to check if a FEN position is legal (e.g. both kings in check simultaneously)?"
+open question "Should PGN export include standard headers (Event, Site, Date, Round, White, Black, Result) or only the move list?"
+open question "When CallerNavigatesTo is called with move_index = 0 and history is empty, should it be rejected or be a no-op?"
+open question "Should the library expose a perft function for move generation testing and performance benchmarking?"
+open question "Should CallerSelectsPromotion be a no-op (silently ignored) or return an error when no promotion is pending?"
